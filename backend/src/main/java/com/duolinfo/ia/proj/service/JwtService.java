@@ -4,9 +4,11 @@ import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.Date;
 import java.util.Optional;
+import java.util.UUID;
 
 import javax.crypto.SecretKey;
 
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
@@ -19,18 +21,28 @@ import io.jsonwebtoken.security.Keys;
 @Service
 public class JwtService {
 
+    public static final long MAX_PUBLIC_API_TOKEN_TTL_SECONDS = 300L;
     private static final long ACCESS_TOKEN_LIFETIME_MILLIS = 1000L * 60 * 15;
     private static final long REFRESH_TOKEN_LIFETIME_MILLIS = 1000L * 60 * 60 * 24 * 30;
 
     private final SecretKey signingKey;
+    private final AsymmetricCryptoService asymmetricCryptoService;
 
-    public JwtService(@Value("${jwt.secret:}") String secret) {
+    public JwtService(String secret) {
+        this(secret, null);
+    }
+
+    @Autowired
+    public JwtService(
+            @Value("${jwt.secret:}") String secret,
+            @Autowired(required = false) AsymmetricCryptoService asymmetricCryptoService) {
         byte[] secretBytes = secret.getBytes(StandardCharsets.UTF_8);
         if (secretBytes.length < 32) {
             throw new IllegalStateException(
                 "JWT_SECRET precisa conter ao menos 32 bytes aleatórios.");
         }
         this.signingKey = Keys.hmacShaKeyFor(secretBytes);
+        this.asymmetricCryptoService = asymmetricCryptoService;
     }
 
     public String generateToken(User user, String profileType) {
@@ -148,6 +160,82 @@ public class JwtService {
         } catch (NumberFormatException exception) {
             return Optional.empty();
         }
+    }
+
+    public PublicApiTokenIssue generatePublicApiToken(
+            String clientKeyId,
+            String clientIp,
+            long requestedTtlSeconds) {
+        if (asymmetricCryptoService == null) {
+            throw new IllegalStateException("Serviço de criptografia assimétrica não disponível.");
+        }
+        long effectiveTtlSeconds = Math.max(
+            10L,
+            Math.min(requestedTtlSeconds, MAX_PUBLIC_API_TOKEN_TTL_SECONDS)
+        );
+        Instant issuedAt = Instant.now();
+        Instant expiresAt = issuedAt.plusSeconds(effectiveTtlSeconds);
+        String token = Jwts.builder()
+            .id(UUID.randomUUID().toString())
+            .subject(clientKeyId)
+            .claim("type", "public_api")
+            .claim("ip", clientIp == null ? "" : clientIp)
+            .issuedAt(Date.from(issuedAt))
+            .expiration(Date.from(expiresAt))
+            .signWith(asymmetricCryptoService.getServerSigningPrivateKey(), Jwts.SIG.ES256)
+            .compact();
+        return new PublicApiTokenIssue(token, effectiveTtlSeconds, expiresAt.toEpochMilli());
+    }
+
+    public Optional<PublicApiTokenClaims> parseAndValidatePublicApiToken(String token) {
+        if (asymmetricCryptoService == null || token == null || token.isBlank()) {
+            return Optional.empty();
+        }
+        try {
+            Claims claims = Jwts.parser()
+                .verifyWith(asymmetricCryptoService.getServerSigningPublicKey())
+                .build()
+                .parseSignedClaims(token)
+                .getPayload();
+
+            if (!"public_api".equals(claims.get("type", String.class))) {
+                return Optional.empty();
+            }
+            String clientKeyId = claims.getSubject();
+            Date issuedAt = claims.getIssuedAt();
+            Date expiration = claims.getExpiration();
+            if (clientKeyId == null || clientKeyId.isBlank() || issuedAt == null || expiration == null) {
+                return Optional.empty();
+            }
+            long lifetimeMillis = expiration.getTime() - issuedAt.getTime();
+            if (lifetimeMillis <= 0L || lifetimeMillis > MAX_PUBLIC_API_TOKEN_TTL_SECONDS * 1000L) {
+                return Optional.empty();
+            }
+            if (Instant.now().isAfter(expiration.toInstant())) {
+                return Optional.empty();
+            }
+            return Optional.of(new PublicApiTokenClaims(
+                clientKeyId,
+                claims.getId(),
+                claims.get("ip", String.class),
+                issuedAt.toInstant(),
+                expiration.toInstant()
+            ));
+        } catch (RuntimeException exception) {
+            return Optional.empty();
+        }
+    }
+
+    public record PublicApiTokenIssue(String token, long expiresInSeconds, long expiresAtEpochMs) {
+    }
+
+    public record PublicApiTokenClaims(
+        String clientKeyId,
+        String jti,
+        String issuedIp,
+        Instant issuedAt,
+        Instant expiresAt
+    ) {
     }
 
     private Claims getClaims(String token) {

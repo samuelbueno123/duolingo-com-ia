@@ -2,6 +2,7 @@ package com.duolinfo.ia.proj.config;
 
 import java.io.IOException;
 
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.http.HttpMethod;
@@ -17,8 +18,15 @@ import org.springframework.security.web.authentication.UsernamePasswordAuthentic
 import org.springframework.security.web.context.NullSecurityContextRepository;
 import org.springframework.security.web.context.SecurityContextRepository;
 import org.springframework.web.cors.CorsConfigurationSource;
+import org.springframework.web.filter.CorsFilter;
+
+import com.duolinfo.ia.proj.service.AsymmetricCryptoService;
+import com.duolinfo.ia.proj.service.ClientSecurityRegistryService;
+import com.duolinfo.ia.proj.service.JwtService;
+import com.duolinfo.ia.proj.service.RateLimitService;
 
 import jakarta.servlet.http.HttpServletResponse;
+import tools.jackson.databind.ObjectMapper;
 
 @Configuration
 @EnableWebSecurity
@@ -40,7 +48,30 @@ public class SecurityConfig {
             HttpSecurity http,
             SecurityContextRepository securityContextRepository,
             CorsConfigurationSource corsConfigurationSource,
-            JwtAuthenticationFilter jwtAuthFilter) throws Exception {
+            JwtAuthenticationFilter jwtAuthFilter,
+            RateLimitService rateLimitService,
+            ClientIpResolver clientIpResolver,
+            AsymmetricCryptoService asymmetricCryptoService,
+            ClientSecurityRegistryService clientSecurityRegistryService,
+            JwtService jwtService,
+            ObjectMapper objectMapper,
+            @Value("${app.security.public-api-auth.required:true}") boolean publicApiAuthRequired,
+            @Value("${app.security.public-api-auth.clock-skew-seconds:120}") long clockSkewSeconds) throws Exception {
+
+        AntiDdosRateLimitFilter antiDdosFilter = new AntiDdosRateLimitFilter(
+            rateLimitService,
+            clientIpResolver,
+            asymmetricCryptoService,
+            objectMapper
+        );
+        PublicApiSecurityFilter publicApiSecurityFilter = new PublicApiSecurityFilter(
+            asymmetricCryptoService,
+            clientSecurityRegistryService,
+            jwtService,
+            objectMapper,
+            publicApiAuthRequired,
+            clockSkewSeconds
+        );
 
         http
             .cors(cors -> cors.configurationSource(corsConfigurationSource))
@@ -51,6 +82,9 @@ public class SecurityConfig {
                 .sessionCreationPolicy(SessionCreationPolicy.STATELESS))
             .authorizeHttpRequests(authorize -> authorize
                 .requestMatchers(HttpMethod.OPTIONS, "/**").permitAll()
+
+                .requestMatchers(HttpMethod.GET, "/api/security/public-key").permitAll()
+                .requestMatchers(HttpMethod.POST, "/api/security/handshake").permitAll()
 
                 .requestMatchers(HttpMethod.POST, "/api/users", "/api/students")
                     .permitAll()
@@ -187,7 +221,9 @@ public class SecurityConfig {
 
                 // New API operations are administrative unless explicitly granted above.
                 .anyRequest().hasRole("ADMIN"))
+            .addFilterAfter(antiDdosFilter, CorsFilter.class)
             .addFilterBefore(jwtAuthFilter, UsernamePasswordAuthenticationFilter.class)
+            .addFilterAfter(publicApiSecurityFilter, JwtAuthenticationFilter.class)
             .exceptionHandling(exceptions -> exceptions
                 .authenticationEntryPoint((request, response, exception) ->
                     writeError(request, response, HttpServletResponse.SC_UNAUTHORIZED,

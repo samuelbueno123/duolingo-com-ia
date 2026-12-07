@@ -13,8 +13,11 @@ import org.springframework.web.cors.UrlBasedCorsConfigurationSource;
 @Configuration
 public class CorsConfig {
 
-	@Value("${CORS_ALLOWED_ORIGINS:http://localhost:3000,http://localhost:5000,http://localhost:5500,http://localhost:8081}")
+	@Value("${CORS_ALLOWED_ORIGINS:*}")
 	private String allowedOrigins;
+
+	@Value("${app.cors.allow-all-origins:${APP_CORS_ALLOW_ALL_ORIGINS:true}}")
+	private boolean allowAllOrigins;
 
 	@Bean
 	public CorsConfigurationSource corsConfigurationSource() {
@@ -26,26 +29,11 @@ public class CorsConfig {
 				.filter(origin -> !origin.isBlank())
 				.toList();
 
-		if (origins.contains("*")) {
-			// Wildcard origin cannot be used with credentials in secure CORS
-			configuration.setAllowedOriginPatterns(List.of(
-					"http://localhost:*",
-					"http://127.0.0.1:*",
-					"http://192.168.*.*:*",
-					"http://10.*.*.*:*",
-					"http://172.*.*.*:*"
-			));
+		if (allowAllOrigins || origins.isEmpty() || origins.contains("*")) {
+			// Permite qualquer origem (qualquer IP de VPN, LAN, WAN ou domínio em produção) com credenciais
+			configuration.setAllowedOriginPatterns(List.of("*"));
 		} else {
-			// Permite origens explicitamente configuradas e origens locais seguras para desenvolvimento e mobile
-			List<String> patterns = new java.util.ArrayList<>(origins);
-			patterns.addAll(List.of(
-					"http://localhost:*",
-					"http://127.0.0.1:*",
-					"http://192.168.*.*:*",
-					"http://10.*.*.*:*",
-					"http://172.*.*.*:*"
-			));
-			configuration.setAllowedOriginPatterns(patterns.stream().distinct().toList());
+			configuration.setAllowedOriginPatterns(origins.stream().distinct().toList());
 		}
 
 		configuration.setAllowedMethods(
@@ -55,12 +43,31 @@ public class CorsConfig {
 						"PUT",
 						"DELETE",
 						"PATCH",
-						"OPTIONS"
+						"OPTIONS",
+						"HEAD"
 				)
 		);
 
 		configuration.setAllowedHeaders(List.of("*"));
+		configuration.setExposedHeaders(List.of(
+				"Authorization",
+				"X-Correlation-Id",
+				"X-Request-Id",
+				"Retry-After",
+				"X-RateLimit-Limit",
+				"X-RateLimit-Remaining",
+				"X-Server-Key-Id",
+				"X-Server-Timestamp",
+				"X-Server-Nonce",
+				"X-Server-Body-Sha256",
+				"X-Server-Sha256",
+				"X-Server-Signature",
+				"X-Server-Proof",
+				"X-Client-Token-Required",
+				"X-Security-Rehandshake-Required"
+		));
 		configuration.setAllowCredentials(true);
+		configuration.setMaxAge(3600L);
 
 		UrlBasedCorsConfigurationSource source =
 				new UrlBasedCorsConfigurationSource();
